@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html lang="ar">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>سجل مهمات أسترو بوت للتركيز</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        'astro-blue': '#007BFF', // Primary Astro Blue
+                        'astro-sky': '#E6F0FF', // Light background
+                        'astro-yellow': '#FFD700', // Accent Gold/Yellow
+                        'astro-red': '#FF4500', // Danger/Skip Red
+                        'astro-green': '#32CD32', // Success Green
+                        'astro-purple': '#8A2BE2', // Focus color
+                    }
+                }
+            }
+        }
+    </script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, onSnapshot, setDoc, updateDoc, runTransaction, serverTimestamp, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Firebase Global Variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        // Gemini TTS Configuration
+        const TTS_MODEL = "gemini-2.5-flash-preview-tts";
+        const TTS_VOICE = "Kore"; // A firm, robotic-sounding voice for Astro Bot.
+        const API_KEY = ""; // Placeholder for Canvas environment key injection
+        
+        // --- ASTRO BOT IMAGE URLs ---
+        const DEFAULT_ASTRO_BOT_IMAGE_URL = "https://static.wikia.nocookie.net/astrosplayroom/images/b/bb/Astro_wave_transparent_square.png/revision/latest?cb=20200821114955";
+        const WINNING_ASTRO_BOT_IMAGE_URL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSn6BLHIeYgAAinw3inI7mGngeEts7zbV9vzRxkxvzKQA&s=10"; // Winning Image
+        const SAD_ASTRO_BOT_IMAGE_URL = "https://static.wikia.nocookie.net/unanything/images/0/06/Astro.jpg/revision/latest?cb=20210803011401"; // Sad/Skipped Image
+
+
+        setLogLevel('Debug'); // Enable Firestore logging
+
+        let app;
+        let db;
+        let auth;
+        let userId = null;
+
+        // --- Core App State ---
+        const state = {
+            currentPage: 'home',
+            stars: 0,
+            coins: 0,
+            dailyLog: [],
+            currentTask: null,
+            timerInterval: null,
+            timerRemaining: 0,
+            isAuthReady: false,
+            isSpeaking: false, // NEW: State for TTS loading indicator
+            shopItems: [
+                { id: 'stk1', name: 'ملصق خارق', cost: 10, type: 'stars', imageUrl: '🚀' },
+                { id: 'stk2', name: 'صندوق مكافآت غامض', cost: 20, type: 'stars', imageUrl: '📦' },
+                // Controlled Screen Time Rewards
+                { id: 'dtx1', name: 'قسيمة لعب 30 دقيقة', cost: 15, type: 'stars', imageUrl: '🕹️' },
+                { id: 'dtx2', name: 'قسيمة هاتف 15 دقيقة', cost: 10, type: 'coins', imageUrl: '📱' },
+            ],
+        };
+
+        // Added 'Deep Focus' task
+        const availableTasks = [
+            { id: 'f', name: 'التركيز العميق في الفضاء', duration: 25 * 60, icon: '🌌', rewardMessage: 'تركيز عميق مثالي! لقد أثبت سيطرتك على الوقت.' },
+            { id: 'c', name: 'وضع هادئ لوقت قصير', duration: 15 * 60, icon: '🧘', rewardMessage: 'عملية هدوء مثالية. أنت متحكم!' },
+            { id: 'd', name: 'تنظيف منطقة اللعب', duration: 5 * 60, icon: '🧼', rewardMessage: 'تنظيف سريع وفعّال! البيئة جاهزة للمهمة القادمة.' },
+            { id: 'p', name: 'التعاون مع الآخرين', duration: 10 * 60, icon: '🤝', rewardMessage: 'أداء جماعي رائع! التواصل هو المفتاح.' },
+            { id: 'b', name: 'تناول الطعام بهدوء', duration: 10 * 60, icon: '🍽️', rewardMessage: 'بطارية الجسم مشحونة بالكامل الآن!' },
+            { id: 's', name: 'مهمة قراءة كتاب جديد', duration: 15 * 60, icon: '📚', rewardMessage: 'تم تحميل بيانات جديدة بنجاح! القراءة متعة.' },
+        ];
+
+        const funFacts = [
+            "الحوت الأزرق الصغير أكبر حجماً من الفيل!",
+            "هل تعلم أن القطة لديها 32 عضلة في كل أذن؟",
+            "النحل يرقص ليخبر بعضه البعض عن مكان أفضل الزهور!",
+            "النمور لديها خطوط على جلدها، وليست فقط على فروها!",
+            "قلب الجمبري يوجد في رأسه!",
+            "الأخطبوط لديه ثلاثة قلوب!",
+            "لا يمكن للبط أن يمشي بدون أن يتأرجح!",
+            "هل تعلم أن الدماغ يستخدم 20% من كل الأكسجين الذي تتنفسه؟ إنه قوي جداً!",
+        ];
+
+        // --- TTS Helper Functions (PCM to WAV conversion) ---
+
+        function base64ToArrayBuffer(base64) {
+            const binaryString = atob(base64);
+            const len = binaryString.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            return bytes.buffer;
+        }
+
+        function pcmToWav(pcm16, sampleRate) {
+            const numChannels = 1;
+            const bytesPerSample = 2; // Int16
+            const blockAlign = numChannels * bytesPerSample;
+            const byteRate = sampleRate * blockAlign;
+            const dataSize = pcm16.length * bytesPerSample;
+            const buffer = new ArrayBuffer(44 + dataSize);
+            const view = new DataView(buffer);
+
+            // RIFF chunk descriptor
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + dataSize, true);
+            writeString(view, 8, 'WAVE');
+
+            // FMT sub-chunk
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true); // Sub-chunk size: 16
+            view.setUint16(20, 1, true);  // Audio format (1 for PCM)
+            view.setUint16(22, numChannels, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, byteRate, true);
+            view.setUint16(32, blockAlign, true);
+            view.setUint16(34, bytesPerSample * 8, true); // Bits per sample: 16
+
+            // Data sub-chunk
+            writeString(view, 36, 'data');
+            view.setUint32(40, dataSize, true);
+
+            // Write PCM data
+            let offset = 44;
+            for (let i = 0; i < pcm16.length; i++) {
+                view.setInt16(offset, pcm16[i], true);
+                offset += 2;
+            }
+
+            return new Blob([view], { type: 'audio/wav' });
+        }
+
+        function writeString(view, offset, string) {
+            for (let i = 0; i < string.length; i++) {
+                view.setUint8(offset + i, string.charCodeAt(i));
+            }
+        }
+
+        async function speakText(text) {
+            if (!text) return;
+
+            // Set loading state and rerender to display the indicator
+            state.isSpeaking = true; 
+            renderApp(); 
+            
+            console.log("Astro Bot is speaking:", text);
+            
+            const payload = {
+                contents: [{
+                    parts: [{ text: `قل بصوت آلي باللغة العربية: ${text}` }]
+                }],
+                generationConfig: {
+                    responseModalities: ["AUDIO"],
+                    speechConfig: {
+                        voiceConfig: {
+                            prebuiltVoiceConfig: { voiceName: TTS_VOICE }
+                        }
+                    }
+                },
+                model: TTS_MODEL
+            };
+
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${TTS_MODEL}:generateContent?key=${API_KEY}`;
+            const maxRetries = 3;
+            let attempt = 0;
+            let success = false;
+
+            try {
+                while (attempt < maxRetries) {
+                    try {
+                        const response = await fetch(apiUrl, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(payload)
+                        });
+
+                        if (!response.ok) {
+                            throw new Error(`API call failed with status: ${response.status}`);
+                        }
+
+                        const result = await response.json();
+                        const part = result?.candidates?.[0]?.content?.parts?.[0];
+                        const audioData = part?.inlineData?.data;
+                        const mimeType = part?.inlineData?.mimeType;
+
+                        if (audioData && mimeType && mimeType.startsWith("audio/")) {
+                            // Extract sample rate (default 16000Hz for L16)
+                            const sampleRateMatch = mimeType.match(/rate=(\d+)/);
+                            const sampleRate = sampleRateMatch ? parseInt(sampleRateMatch[1], 10) : 16000;
+                            
+                            const pcmData = base64ToArrayBuffer(audioData);
+                            const pcm16 = new Int16Array(pcmData);
+                            
+                            const wavBlob = pcmToWav(pcm16, sampleRate);
+                            const audioUrl = URL.createObjectURL(wavBlob);
+                            
+                            const audio = new Audio(audioUrl);
+                            audio.play();
+                            success = true;
+                            break; // Exit loop on success
+                        } else {
+                            console.error("TTS Response missing audio data:", result);
+                            break;
+                        }
+
+                    } catch (error) {
+                        attempt++;
+                        if (attempt >= maxRetries) {
+                            console.error("Failed to generate speech after multiple retries:", error);
+                            break;
+                        }
+                        const delay = Math.pow(2, attempt) * 1000; // Exponential backoff
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                    }
+                }
+            } finally {
+                // Clear loading state and rerender regardless of success
+                state.isSpeaking = false;
+                renderApp();
+            }
+        }
+
+
+        // --- Firebase Initialization and State Listener ---
+
+        function initFirebase() {
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                    } else {
+                        if (!initialAuthToken) {
+                            const anonymousUser = await signInAnonymously(auth);
+                            userId = anonymousUser.user.uid;
+                        }
+                    }
+
+                    if (initialAuthToken && !user) {
+                        await signInWithCustomToken(auth, initialAuthToken);
+                    }
+
+                    if (userId) {
+                        state.isAuthReady = true;
+                        console.log("Firebase Auth Ready. User ID:", userId);
+                        setupFirestoreListener();
+                    } else {
+                        console.error("Failed to establish user authentication.");
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase Initialization Error:", error);
+            }
+        }
+
+        function getUserDataRef(id = userId) {
+            return doc(db, 'artifacts', appId, 'users', id, 'progress', 'data');
+        }
+
+        function setupFirestoreListener() {
+            if (!state.isAuthReady || !userId) return;
+
+            const userDataRef = getUserDataRef();
+
+            onSnapshot(userDataRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    state.stars = data.stars || 0;
+                    state.coins = data.coins || 0;
+                    state.dailyLog = data.dailyLog || [];
+                } else {
+                    setDoc(userDataRef, { stars: 0, coins: 0, dailyLog: [], createdAt: serverTimestamp() }, { merge: true });
+                }
+                renderApp();
+            }, (error) => {
+                console.error("Firestore Snapshot Error:", error);
+            });
+        }
+
+        // --- Data Persistence Functions ---
+
+        async function updateProgress(deltaStars = 0, deltaCoins = 0, newLogEntry = null) {
+            if (!state.isAuthReady || !userId) {
+                console.warn("Auth not ready. Cannot update progress.");
+                return;
+            }
+
+            const userDataRef = getUserDataRef();
+
+            try {
+                await runTransaction(db, async (transaction) => {
+                    const docSnap = await transaction.get(userDataRef);
+                    if (!docSnap.exists()) {
+                        throw "Document does not exist!";
+                    }
+
+                    const currentData = docSnap.data();
+                    const newStars = (currentData.stars || 0) + deltaStars;
+                    const newCoins = (currentData.coins || 0) + deltaCoins;
+                    let newLog = currentData.dailyLog || [];
+
+                    if (newLogEntry) {
+                        newLog.push({ ...newLogEntry, timestamp: Date.now() });
+
+                        const twentyFourHoursAgo = Date.now() - (24 * 60 * 60 * 1000);
+                        newLog = newLog.filter(entry => entry.timestamp > twentyFourHoursAgo);
+                    }
+
+                    transaction.update(userDataRef, {
+                        stars: Math.max(0, newStars),
+                        coins: Math.max(0, newCoins),
+                        dailyLog: newLog,
+                        lastUpdated: serverTimestamp()
+                    });
+                });
+                console.log("Transaction successfully committed!");
+            } catch (e) {
+                console.error("Transaction failed: ", e);
+            }
+        }
+
+
+        // --- UI Rendering Functions ---
+
+        function navigate(page) {
+            state.currentPage = page;
+            renderApp();
+        }
+
+        function getStarIcon(size = '24') {
+            return `<svg xmlns="http://www.w3.org/2000/svg" class="w-${size} h-${size} text-astro-yellow fill-current" viewBox="0 0 24 24"><path d="M12 2l3.09 6.32L22 9.27l-5 4.88 1.18 6.88L12 18.25l-6.18 3.58L7 14.15l-5-4.88 6.91-1.05L12 2z"/></svg>`;
+        }
+
+        function getCoinIcon(size = '24') {
+            return `<svg xmlns="http://www.w3.org/2000/svg" class="w-${size} h-${size} text-amber-500 fill-current" viewBox="0 0 24 24"><path d="M12 2c5.523 0 10 4.477 10 10s-4.477 10-10 10S2 17.523 2 12 6.477 2 12 2zm0 18c4.418 0 8-3.582 8-8s-3.582-8-8-8-8 3.582-8 8 3.582 8 8 8zm-2.5-4h5c.828 0 1.5-.672 1.5-1.5v-3c0-.828-.672-1.5-1.5-1.5h-5c-.828 0-1.5.672-1.5 1.5v3c0 .828.672 1.5 1.5 1.5zm.5-4h4v2h-4v-2z"/></svg>`;
+        }
+        
+        // Astro Bot Icon - Simple SVG
+        function getAstroBotIcon(size = '6') {
+            return `<svg class="w-${size} h-${size} fill-current text-white" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2 14h-4c-1.1 0-2-.9-2-2v-2c0-1.1.9-2 2-2h4c1.1 0 2 .9 2 2v2c0 1.1-.9 2-2 2zM9 9c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm6 0c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1z"/></svg>`;
+        }
+
+        function renderApp() {
+            const appContainer = document.getElementById('app-container');
+            if (!appContainer) return;
+
+            // Header and Scoreboard (visible on all pages)
+            const headerHTML = `
+                <div class="flex justify-between items-center p-4 bg-white shadow-xl rounded-b-xl z-10 sticky top-0 border-b-4 border-astro-blue" dir="rtl">
+                    <div class="flex items-center space-x-2 space-x-reverse text-xl font-extrabold text-astro-blue">
+                        <svg class="w-8 h-8 fill-current text-astro-blue" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2 14h-4c-1.1 0-2-.9-2-2v-2c0-1.1.9-2 2-2h4c1.1 0 2 .9 2 2v2c0 1.1-.9 2-2 2zM9 9c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm6 0c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1z"/></svg>
+                        <span class="text-3xl">سجل مهمات أسترو بوت</span>
+                    </div>
+                    <div class="flex items-center space-x-4 space-x-reverse">
+                        <div class="flex items-center p-2 bg-astro-yellow rounded-full shadow-md">
+                            ${getStarIcon('6')}
+                            <span class="mr-1 text-xl font-bold text-gray-800">${state.stars}</span>
+                        </div>
+                        <div class="flex items-center p-2 bg-amber-300 rounded-full shadow-md">
+                            ${getCoinIcon('6')}
+                            <span class="mr-1 text-xl font-bold text-gray-800">${state.coins}</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            let mainContentHTML = '';
+
+            switch (state.currentPage) {
+                case 'home':
+                    mainContentHTML = renderHomePage();
+                    break;
+                case 'task':
+                    mainContentHTML = renderTaskPage();
+                    break;
+                case 'shop':
+                    mainContentHTML = renderShopPage();
+                    break;
+                case 'report':
+                    mainContentHTML = renderReportPage();
+                    break;
+                default:
+                    mainContentHTML = renderHomePage();
+            }
+
+            // Footer Navigation
+            const footerHTML = `
+                <div class="fixed bottom-0 left-0 right-0 bg-white p-2 flex justify-around shadow-2xl border-t-4 border-astro-blue" dir="rtl">
+                    <button onclick="navigate('home')" class="nav-btn ${state.currentPage === 'home' ? 'text-astro-blue scale-110' : 'text-gray-500'}">🏠 مهمات</button>
+                    <button onclick="navigate('shop')" class="nav-btn ${state.currentPage === 'shop' ? 'text-astro-blue scale-110' : 'text-gray-500'}">🛍️ المتجر</button>
+                    <button onclick="navigate('report')" class="nav-btn ${state.currentPage === 'report' ? 'text-astro-blue scale-110' : 'text-gray-500'}">📜 تقرير</button>
+                </div>
+            `;
+
+            appContainer.innerHTML = headerHTML + '<div class="flex-grow p-4 mb-20">' + mainContentHTML + '</div>' + footerHTML;
+            // Ensure global functions are available
+            window.navigate = navigate;
+            window.startTask = startTask;
+            window.skipTask = skipTask;
+            window.buyItem = buyItem;
+            window.showFunFactModal = showFunFactModal;
+            window.logTemptationAvoided = logTemptationAvoided; // New function
+        }
+
+        // --- Page Renderers ---
+
+        function renderHomePage() {
+            
+            const taskListHTML = availableTasks.map(task => {
+                const isCompleted = state.dailyLog.some(log => log.taskId === task.id && log.status === 'completed' && new Date(log.timestamp).toDateString() === new Date().toDateString());
+                const buttonClasses = isCompleted
+                    ? 'bg-gray-400 cursor-not-allowed'
+                    : task.id === 'f' 
+                        ? 'bg-astro-purple hover:bg-purple-600 active:bg-purple-700 hover:shadow-xl'
+                        : 'bg-astro-green hover:bg-green-600 active:bg-green-700 hover:shadow-xl';
+
+                return `
+                    <div class="bg-white p-4 rounded-xl shadow-lg flex items-center justify-between transition-all duration-300 transform hover:scale-[1.02] ${isCompleted ? 'opacity-70' : ''}" dir="rtl">
+                        <div class="flex items-center space-x-3 space-x-reverse">
+                            <span class="text-4xl">${task.icon}</span>
+                            <div class="text-right">
+                                <h3 class="text-2xl font-bold text-gray-800">${task.name}</h3>
+                                <p class="text-sm text-gray-500">${task.duration / 60} دقائق</p>
+                            </div>
+                        </div>
+                        <button
+                            onclick="startTask('${task.id}')"
+                            ${isCompleted ? 'disabled' : ''}
+                            class="text-white text-lg font-bold py-3 px-6 rounded-full transition-colors ${buttonClasses} shadow-md"
+                        >
+                            ${isCompleted ? '✅ تم التحميل' : 'تشغيل المهمة'}
+                        </button>
+                    </div>
+                `;
+            }).join('');
+
+            // Star Progress Bar
+            const maxStarsForGoal = 50;
+            const progressPercent = Math.min(100, (state.stars / maxStarsForGoal) * 100);
+
+            const speakingIndicatorHTML = state.isSpeaking ? `
+                <div class="bg-astro-purple p-3 rounded-xl shadow-lg mb-6 flex items-center justify-center text-white font-bold text-xl animate-pulse" dir="rtl">
+                    <svg class="w-6 h-6 fill-current text-white mr-2" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2 14h-4c-1.1 0-2-.9-2-2v-2c0-1.1.9-2 2-2h4c1.1 0 2 .9 2 2v2c0 1.1-.9 2-2 2zM9 9c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1zm6 0c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1z"/></svg>
+                    <span>أسترو بوت يتحدث... انتظر قليلاً</span>
+                </div>
+            ` : '';
+
+
+            const homeHTML = `
+                <div class="text-center mb-6">
+                    <h1 class="text-4xl font-extrabold text-astro-blue mb-4" dir="rtl">مرحباً يا كابتن وسيم! </h1>
+                    
+                    <a href="${DEFAULT_ASTRO_BOT_IMAGE_URL}" target="_blank" class="block mb-4">
+                        <img 
+                            src="${DEFAULT_ASTRO_BOT_IMAGE_URL}" 
+                            onerror="this.onerror=null; this.src='https://placehold.co/150x150/007bff/ffffff?text=Astro+Bot'"
+                            alt="Astro Bot Robot Companion" 
+                            class="w-full max-w-xs mx-auto h-auto rounded-full shadow-2xl border-4 border-astro-yellow mb-4 p-2 bg-white object-cover"
+                        />
+                    </a>
+                    
+                    ${speakingIndicatorHTML}
+
+                    <div class="flex justify-center mt-6 mb-8 space-x-4 space-x-reverse">
+                        <!-- Temptation Logger Button -->
+                        <button onclick="logTemptationAvoided()" class="flex items-center space-x-2 space-x-reverse text-2xl font-bold py-4 px-6 rounded-full bg-astro-purple text-white hover:bg-purple-600 transition-colors shadow-xl transform hover:scale-105">
+                            <span>🚫 قاومت الإغراء!</span>
+                        </button>
+
+                        <button onclick="showFunFactModal()" class="flex items-center space-x-2 space-x-reverse text-2xl font-bold py-4 px-6 rounded-full bg-astro-red text-white hover:bg-red-600 transition-colors shadow-xl transform hover:scale-105">
+                            <span>معلومة ممتعة!</span>
+                            <span class="text-3xl">💡</span>
+                        </button>
+                    </div>
+                </div>
+                
+                <div class="bg-white p-4 rounded-xl shadow-lg mb-6 border-4 border-astro-yellow" dir="rtl">
+                    <h2 class="text-2xl font-bold text-gray-700 mb-2 text-right">هدف المكافآت!</h2>
+                    <div class="w-full bg-gray-200 rounded-full h-8 overflow-hidden">
+                        <div class="progress-bar-fill bg-astro-yellow h-8 flex items-center justify-center text-sm font-bold text-astro-blue" style="width: ${progressPercent}%">
+                            ${state.stars} نجمة!
+                        </div>
+                    </div>
+                </div>
+
+                <h2 class="text-3xl font-extrabold text-astro-blue mb-4 text-right flex items-center space-x-2 space-x-reverse" dir="rtl">
+                    <span class="text-5xl">🤖</span>
+                    <span>قائمة مهمات أسترو بوت</span>
+                </h2>
+                <div class="space-y-4">
+                    ${taskListHTML}
+                </div>
+            `;
+            return homeHTML;
+        }
+
+        function renderTaskPage() {
+            if (!state.currentTask) return renderHomePage();
+
+            const { name, duration, icon } = state.currentTask;
+            const minutes = Math.floor(state.timerRemaining / 60);
+            const seconds = state.timerRemaining % 60;
+            // Calculate progress percentage, ensuring it doesn't go below 0 (though timerRemaining handles this)
+            const progress = (state.timerRemaining / duration) * 100; 
+
+            return `
+                <div class="text-center p-6 bg-white rounded-xl shadow-2xl border-8 border-astro-blue animate-pulse-once" dir="rtl">
+                    <h1 class="text-5xl font-extrabold text-astro-red mb-4">${icon} ${name}</h1>
+                    <p class="text-xl text-gray-600 mb-6">أسترو بوت يراقبك. ابقَ في منطقة التركيز!</p>
+
+                    <div class="text-9xl font-mono font-bold text-astro-blue mb-8 p-8 bg-astro-sky rounded-full inline-block shadow-inner border-4 border-astro-blue">
+                        ${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}
+                    </div>
+
+                    
+                    <div class="w-full bg-gray-200 rounded-full h-6 mb-8 overflow-hidden">
+                        <div class="progress-bar-fill bg-astro-green h-6" style="width: ${progress}%"></div>
+                    </div>
+
+                    <div class="flex justify-center space-x-6">
+                        <button onclick="skipTask()" class="flex-1 text-white text-2xl font-bold py-4 px-8 rounded-full bg-astro-red hover:bg-red-600 active:bg-red-700 shadow-xl transition-all transform hover:scale-105">
+                            ❌ إيقاف المهمة
+                        </button>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderShopPage() {
+            const itemsHTML = state.shopItems.map(item => {
+                const isAffordable = item.type === 'stars'
+                    ? state.stars >= item.cost
+                    : state.coins >= item.cost;
+                const buttonClasses = isAffordable
+                    ? 'bg-astro-yellow hover:bg-yellow-400 active:bg-yellow-500 shadow-lg text-astro-blue'
+                    : 'bg-gray-400 cursor-not-allowed text-gray-600';
+
+                return `
+                    <div class="bg-white p-4 rounded-xl shadow-lg border-4 border-astro-blue flex flex-col items-center text-center transition-all duration-300 transform hover:scale-[1.03]">
+                        <span class="text-6xl mb-3">${item.imageUrl}</span>
+                        <h3 class="text-2xl font-extrabold text-astro-blue mb-2">${item.name}</h3>
+                        <p class="text-xl font-bold mb-4 flex items-center justify-center">
+                            ${item.cost} ${item.type === 'stars' ? getStarIcon('6') : getCoinIcon('6')}
+                        </p>
+                        <button
+                            onclick="buyItem('${item.id}', ${item.cost}, '${item.type}')"
+                            ${isAffordable ? '' : 'disabled'}
+                            class="w-full text-lg font-bold py-3 px-6 rounded-full transition-colors ${buttonClasses}"
+                        >
+                            ${isAffordable ? 'اشتر الآن!' : 'نقص رصيد'}
+                        </button>
+                    </div>
+                `;
+            }).join('');
+
+            return `
+                <h1 class="text-4xl font-extrabold text-astro-yellow text-center mb-6" dir="rtl">مركز مكافآت أسترو بوت 🎁</h1>
+                <p class="text-center text-xl text-gray-600 mb-8" dir="rtl">استبدل نجومك وعملاتك بمكافآت مذهلة!</p>
+                <div class="grid grid-cols-2 gap-4">
+                    ${itemsHTML}
+                </div>
+            `;
+        }
+
+        function renderReportPage() {
+            const today = new Date().toDateString();
+            const todayLog = state.dailyLog.filter(log => new Date(log.timestamp).toDateString() === today);
+
+            const resistanceCount = todayLog.filter(log => log.action === 'temptation_avoided').length;
+
+            const reportItems = availableTasks.map(task => {
+                const logEntry = todayLog.find(log => log.taskId === task.id);
+                let statusIcon = '❓';
+                let statusText = 'انتظار التشغيل';
+                let statusColor = 'text-gray-500';
+
+                if (logEntry) {
+                    if (logEntry.status === 'completed') {
+                        statusIcon = '✅';
+                        statusText = 'اكتملت بنجاح';
+                        statusColor = 'text-astro-green';
+                    } else if (logEntry.status === 'skipped') {
+                        statusIcon = '❌';
+                        statusText = 'تم الإيقاف';
+                        statusColor = 'text-astro-red';
+                    }
+                }
+
+                return `
+                    <div class="bg-white p-4 rounded-xl shadow-md flex items-center justify-between" dir="rtl">
+                        <div class="flex items-center space-x-3 space-x-reverse">
+                            <span class="text-3xl">${task.icon}</span>
+                            <h3 class="text-xl font-bold text-gray-800">${task.name}</h3>
+                        </div>
+                        <div class="flex items-center space-x-2 space-x-reverse">
+                            <span class="text-3xl ${statusColor}">${statusIcon}</span>
+                            <span class="text-lg font-semibold ${statusColor}">${statusText}</span>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            return `
+                <h1 class="text-4xl font-extrabold text-astro-blue text-center mb-6" dir="rtl">سجل أداء الكابتن اليومي 📋</h1>
+                <p class="text-center text-lg text-gray-600 mb-8" dir="rtl">ملخص مهام وسيم لهذا اليوم.</p>
+                
+                <div class="p-4 bg-astro-purple text-white rounded-xl shadow-lg text-center border-4 border-astro-blue mb-6" dir="rtl">
+                    <p class="text-2xl font-extrabold">عدد مرات مقاومة الإغراء اليوم:</p>
+                    <p class="text-4xl font-extrabold">${resistanceCount}</p>
+                    <p class="text-sm">هذا دليل على قوة الإرادة!</p>
+                </div>
+
+                <div class="space-y-3">
+                    ${reportItems}
+                </div>
+                <div class="mt-8 p-4 bg-astro-yellow rounded-xl shadow-lg text-center border-4 border-astro-blue" dir="rtl">
+                    <p class="text-2xl font-extrabold text-astro-blue">إجمالي نقاط النجم اليوم:</p>
+                    <p class="text-4xl font-extrabold text-gray-800">${todayLog.filter(l => l.status === 'completed').length * 5 + todayLog.filter(l => l.action === 'temptation_avoided').length * 1}</p>
+                </div>
+                <p class="text-center mt-6 text-sm text-gray-500" dir="ltr">User ID: ${userId || 'Loading...'}</p>
+            `;
+        }
+        
+        // --- Core Mechanics Functions ---
+
+        function logTemptationAvoided() {
+            const rewardStars = 1;
+            const logEntry = {
+                action: 'temptation_avoided',
+                message: "تم تسجيل مقاومة إغراء الهاتف",
+                rewardStars: rewardStars
+            };
+
+            updateProgress(rewardStars, 0, logEntry);
+
+            const message = "أحسنت! مقاومة الإغراء هي أعلى درجات الانضباط! نجمة مكافأة فورية لك.";
+            speakText(message);
+            showModal("🚫 بطل المقاومة!", message, '', true, false, DEFAULT_ASTRO_BOT_IMAGE_URL);
+        }
+
+        function startTask(taskId) {
+            if (state.timerInterval) return;
+
+            const task = availableTasks.find(t => t.id === taskId);
+            if (!task) return;
+
+            state.currentTask = task;
+            state.timerRemaining = task.duration;
+            navigate('task');
+            
+            let ttsMessage;
+            if (taskId === 'f') {
+                ttsMessage = "يا كابتن وسيم، نبدأ مهمة التركيز العميق! الهاتف في وضع السكون. تذكر: تركيزك هو قوتنا الخارقة!";
+            } else {
+                ttsMessage = `بدء مهمة: ${task.name}. استعد يا وسيم!`;
+            }
+            speakText(ttsMessage);
+
+            state.timerInterval = setInterval(() => {
+                state.timerRemaining--;
+                if (state.timerRemaining <= 0) {
+                    clearInterval(state.timerInterval);
+                    state.timerInterval = null;
+                    completeTask(task);
+                }
+                renderApp();
+            }, 1000);
+        }
+
+        function completeTask(task) {
+            const rewardStars = 5;
+            const rewardCoins = 2;
+
+            updateProgress(rewardStars, rewardCoins, {
+                taskId: task.id,
+                taskName: task.name,
+                status: 'completed',
+                rewardStars: rewardStars,
+                rewardCoins: rewardCoins
+            });
+
+            showCompletionMessage(rewardStars, rewardCoins, task);
+
+            state.currentTask = null;
+            state.timerRemaining = 0;
+            // Delay navigation slightly to let the user see the reward modal
+            setTimeout(() => navigate('home'), 4000); 
+        }
+
+        function skipTask() {
+            if (state.timerInterval) {
+                clearInterval(state.timerInterval);
+                state.timerInterval = null;
+            }
+
+            if (state.currentTask) {
+                updateProgress(0, 0, {
+                    taskId: state.currentTask.id,
+                    taskName: state.currentTask.name,
+                    status: 'skipped',
+                    message: "تم إيقاف المهمة."
+                });
+
+                showSkipMessage();
+                state.currentTask = null;
+                state.timerRemaining = 0;
+                // Delay navigation slightly to let the user see the skip modal
+                setTimeout(() => navigate('home'), 3000);
+            } else {
+                navigate('home');
+            }
+        }
+
+        async function buyItem(itemId, cost, type) {
+            const item = state.shopItems.find(i => i.id === itemId);
+            if (!item) return;
+
+            const currentBalance = type === 'stars' ? state.stars : state.coins;
+            if (currentBalance < cost) {
+                const message = `خطأ! نقص في الرصيد. تحتاج إلى ${cost - currentBalance} ${type === 'stars' ? 'نجمة' : 'عملة'} إضافية.`;
+                speakText(message);
+                showModal("خطأ في الرصيد", message, '', true, false, DEFAULT_ASTRO_BOT_IMAGE_URL);
+                return;
+            }
+
+            const deltaStars = type === 'stars' ? -cost : 0;
+            const deltaCoins = type === 'coins' ? -cost : 0;
+
+            updateProgress(deltaStars, deltaCoins, {
+                action: 'purchase',
+                itemId: itemId,
+                itemName: item.name
+            });
+            
+            const successMessage = `تمت عملية شراء ${item.name} بنجاح! تذكر أن تستخدم المكافأة في وقتها المحدد لتظل بطلاً في التحكم بالوقت.`;
+            speakText(successMessage);
+            showModal("يا للروعة!", successMessage, '', true, false, DEFAULT_ASTRO_BOT_IMAGE_URL);
+        }
+
+        // --- Visual & Helper Functions ---
+
+        /**
+         * Displays a modal, optionally including the Astro Bot image and link.
+         * @param {string} title 
+         * @param {string} message 
+         * @param {string} additionalContent 
+         * @param {boolean} includeAstroBot - If true, displays the bot image and link.
+         * @param {boolean} isFunFact - If true, changes the text below the image for context.
+         * @param {string} imageUrl - The specific image URL to use for this modal.
+         */
+        function showModal(title, message, additionalContent = '', includeAstroBot = false, isFunFact = false, imageUrl = DEFAULT_ASTRO_BOT_IMAGE_URL) {
+            const modal = document.getElementById('app-modal');
+            
+            let astroBotImageHTML = '';
+            if (includeAstroBot) {
+                // Image linked to the user's provided URL
+                astroBotImageHTML = `
+                    <a href="${imageUrl}" target="_blank" class="block mb-4">
+                        <img 
+                            src="${imageUrl}" 
+                            onerror="this.onerror=null; this.src='https://placehold.co/150x150/007bff/ffffff?text=Astro+Bot'"
+                            alt="Astro Bot Robot Companion" 
+                            class="w-32 h-32 mx-auto rounded-full shadow-lg border-4 border-astro-yellow p-1 bg-white object-cover"
+                        />
+                    </a>
+                    ${isFunFact ? '' : '<p class="text-sm text-astro-blue font-bold mb-3">اضغط لرؤية الصورة الكاملة ⬆️</p>'}
+                `;
+            }
+
+            modal.innerHTML = `
+                <div class="fixed inset-0 bg-black bg-opacity-70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+                    <div class="bg-white p-6 rounded-3xl shadow-2xl max-w-sm w-full text-center border-8 ${includeAstroBot ? 'border-astro-blue' : 'border-gray-300'} transform scale-100 animate-fade-in-up" dir="rtl">
+                        ${astroBotImageHTML}
+                        <h2 class="text-4xl font-extrabold ${includeAstroBot ? 'text-astro-red' : 'text-gray-800'} mb-4">${title}</h2>
+                        <p class="text-2xl font-semibold text-gray-800 mb-6">${message}</p>
+                        ${additionalContent}
+                        <button onclick="document.getElementById('app-modal').innerHTML = ''" 
+                                class="mt-4 text-white text-xl font-bold py-3 px-6 rounded-full bg-astro-blue hover:bg-indigo-600 transition-colors shadow-lg">
+                            مفهوم!
+                        </button>
+                    </div>
+                </div>
+            `;
+        }
+
+        function showFunFactModal() {
+            const funFact = funFacts[Math.floor(Math.random() * funFacts.length)];
+            const title = '🧠 معلومة أسترو بوت ممتعة!';
+            const message = funFact;
+            
+            // TTS Message - The bot recites the fun fact
+            // *** THIS IS THE LINE THAT TRIGGERS THE VOICE ON BUTTON PRESS ***
+            speakText(`معلومة ممتعة: ${funFact}`); 
+
+            // Display the modal with the Waving bot image (default)
+            showModal(title, message, '', true, true, DEFAULT_ASTRO_BOT_IMAGE_URL);
+        }
+
+
+        function showCompletionMessage(stars, coins, task) {
+            
+            // TTS Message - keeping the reward message simple here.
+            const ttsMessage = `رائع! مهمة مكتملة! أحسنت يا وسيم. ${task.rewardMessage} لقد كسبت ${stars} نجوم و ${coins} عملات.`;
+            speakText(ttsMessage);
+
+            const factHTML = `
+                <p class="text-xl text-astro-green font-extrabold" dir="rtl">${task.rewardMessage}</p>
+                <p class="text-lg text-gray-500 mt-2" dir="rtl">اضغط على زر "معلومة ممتعة" لترى مفاجأة!</p>
+            `;
+            // Use the Winning bot image for success
+            showModal(`🎉 مهمة مكتملة! 🎉`, `لقد كسبت ${stars} ${getStarIcon(6)} و ${coins} ${getCoinIcon(6)}!`, factHTML, true, false, WINNING_ASTRO_BOT_IMAGE_URL);
+            spawnConfetti();
+        }
+
+        function showSkipMessage() {
+            const message = "انتباه، انتباه! تم إيقاف المهمة. لا بأس، حاول مجدداً، يا كابتن!";
+            speakText(message);
+            // Use the SAD bot image for skip/failure
+            showModal("مهمة معلقة", message, '', true, false, SAD_ASTRO_BOT_IMAGE_URL);
+        }
+
+        function spawnConfetti() {
+            const container = document.body;
+            const colors = ['#FFD700', '#007BFF', '#FF4500', '#32CD32'];
+            for (let i = 0; i < 50; i++) {
+                const confetti = document.createElement('div');
+                confetti.className = 'confetti';
+                confetti.style.setProperty('--color', colors[Math.floor(Math.random() * colors.length)]);
+                confetti.style.left = `${Math.random() * 100}vw`;
+                confetti.style.animationDuration = `${Math.random() * 2 + 1}s`;
+                confetti.style.animationDelay = `${Math.random() * 0.5}s`;
+                container.appendChild(confetti);
+
+                setTimeout(() => confetti.remove(), 3000);
+            }
+        }
+
+        // --- Global Setup ---
+        window.onload = () => {
+            initFirebase();
+            renderApp();
+        };
+    </script>
+    <style>
+        /* Arabic Font support */
+        @import url('https://fonts.googleapis.com/css2?family=Amiri+Quran&display=swap');
+
+        @keyframes confetti-fall {
+            0% { transform: translateY(-100vh) rotate(0deg); opacity: 1; }
+            100% { transform: translateY(100vh) rotate(360deg); opacity: 0; }
+        }
+        .confetti {
+            position: fixed;
+            width: 12px;
+            height: 12px;
+            background-color: var(--color);
+            border-radius: 50%;
+            animation: confetti-fall 3s linear forwards;
+            top: -12px;
+            z-index: 100;
+        }
+        .progress-bar-fill {
+            transition: width 0.5s ease-in-out;
+        }
+        .nav-btn {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            font-size: 0.75rem;
+            font-weight: 700;
+            padding: 8px 0;
+            transition: transform 0.2s;
+        }
+        body {
+            font-family: 'Amiri Quran', sans-serif;
+            background-color: #E6F0FF; /* Astro Sky */
+        }
+        @keyframes fadeInMove {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-fade-in-up {
+            animation: fadeInMove 0.3s ease-out;
+        }
+        @keyframes pulseOnce {
+            0% { transform: scale(1); border-color: #007BFF; }
+            50% { transform: scale(1.02); border-color: #FFD700; }
+            100% { transform: scale(1); border-color: #007BFF; }
+        }
+        .animate-pulse-once {
+            animation: pulseOnce 1s ease-in-out;
+        }
+        /* Custom Pulse for Indicator */
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+        .animate-pulse {
+            animation: pulse 1.5s infinite;
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col antialiased" dir="rtl">
+
+    <!-- Main Application Container -->
+    <div id="app-container" class="flex flex-col flex-grow">
+        <!-- Content injected by JS -->
+        <div class="text-center p-8 text-xl text-astro-blue font-bold">...أسترو بوت قيد التحميل</div>
+    </div>
+
+    <!-- Modal for Popups -->
+    <div id="app-modal"></div>
+
+</body>
+</html>
+
